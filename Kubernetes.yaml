@@ -1,0 +1,190 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app
+  namespace: default
+spec:
+  replicas: 4 # 4 реплики для обработки пиковой нагрузки
+  revisionHistoryLimit: 3 # Храним только последние 3 ревизии для экономии ресурсов
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25% # Плавное обновление - добавляем не более 1 пода за раз
+      maxUnavailable: 25% # Не более 1 недоступного пода во время обновления
+  
+  selector:
+    matchLabels:
+      app: web-app
+  
+  template:
+    metadata:
+      labels:
+        app: web-app
+        # Добавляем anti-affinity метки для распределения по зонам
+        topology.kubernetes.io/zone: ""
+    
+    spec:
+      # Приоритет подов - обеспечиваем быстрое создание при масштабировании
+      priorityClassName: system-cluster-critical
+      
+      # Анти-аффинити для распределения подов по разным нодам и зонам
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - web-app
+              topologyKey: topology.kubernetes.io/zone
+          - weight: 50
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - web-app
+              topologyKey: kubernetes.io/hostname
+      
+      # Толеранции для распределения по всем зонам
+      tolerations:
+      - key: "zone"
+        operator: "Equal"
+        value: "zone-a"
+        effect: "NoSchedule"
+      - key: "zone"
+        operator: "Equal"
+        value: "zone-b"
+        effect: "NoSchedule"
+      - key: "zone"
+        operator: "Equal"
+        value: "zone-c"
+        effect: "NoSchedule"
+      
+      containers:
+      - name: web-app
+        image: your-web-app:latest
+        imagePullPolicy: IfNotPresent
+        
+        # Ресурсы с учетом характеристик приложения
+        resources:
+          requests:
+            memory: "128Mi" # Базовая потребность в памяти
+            cpu: "50m" # Небольшой CPU для нормальной работы
+          limits:
+            memory: "256Mi" # Лимит с запасом
+            cpu: "500m" # Лимит CPU для обработки пиковых нагрузок
+        
+        # Проверки жизнеспособности
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 80
+          initialDelaySeconds: 15 # Даем время на инициализацию (10 сек + запас)
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 80
+          initialDelaySeconds: 12 # Чуть меньше чем liveness, чтобы быстрее начать принимать трафик
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        # Стартовая проверка - критична для приложений с долгой инициализацией
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 80
+          failureThreshold: 30 # 30 попыток = 150 секунд максимум
+          periodSeconds: 5 # Проверяем каждые 5 секунд
+        
+        ports:
+        - containerPort: 80
+          protocol: TCP
+        
+        # Переменные окружения для оптимизации
+        env:
+        - name: JAVA_OPTS
+          value: "-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0"
+        - name: NODE_OPTIONS
+          value: "--max-old-space-size=192"
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web-app-hpa
+  namespace: default
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web-app
+  
+  minReplicas: 2 # Минимум 2 реплики ночью для отказоустойчивости
+  maxReplicas: 6 # Максимум 6 реплик с запасом на пик
+  
+  # Метрики для автоматического масштабирования
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 60 # Целевая загрузка CPU 60%
+  
+  # Политика масштабирования для плавных изменений
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300 # 5 минут стабилизации перед уменьшением
+      policies:
+      - type: Percent
+        value: 20 # Не более 20% реплик за раз
+        periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 60 # 1 минута стабилизации перед увеличением
+      policies:
+      - type: Percent
+        value: 50 # До 50% реплик за раз для быстрого масштабирования
+        periodSeconds: 60
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app-service
+  namespace: default
+  annotations:
+    # Аннотации для балансировщика (если используете cloud provider)
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+spec:
+  selector:
+    app: web-app
+  ports:
+  - port: 80
+    targetPort: 80
+    protocol: TCP
+  
+  # Headless service для StatefulSet-like discovery (опционально)
+  clusterIP: None
+  
+  # Распределение трафика по всем зонам
+  sessionAffinity: None
+  type: ClusterIP # Используем ClusterIP + Ingress для лучшего контроля
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-app-pdb
+  namespace: default
+spec:
+  minAvailable: 2 # Минимум 2 пода должны быть доступны всегда
+  selector:
+    matchLabels:
+      app: web-app
